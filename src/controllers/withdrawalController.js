@@ -243,7 +243,201 @@ const getWithdrawals = async (req, res) => {
     }
 };
 
+// Get all pending withdrawal requests (Admin only)
+const getPendingWithdrawals = async (req, res) => {
+    try {
+        const withdrawals = await Withdrawal.find({
+            status: "PENDING"
+        })
+            .select("-payoutDetails")
+            .populate("user", "name email")
+            .sort({ createdAt: 1 })
+            .lean();
+
+        return res.status(200).json({
+            success: true,
+            count: withdrawals.length,
+            withdrawals
+        });
+
+    } catch (error) {
+        console.error("Get pending withdrawals error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to fetch pending withdrawals"
+        });
+    }
+};
+
+// Approve or reject a withdrawal (simulation only)
+const processWithdrawal = async (req, res, newStatus) => {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+        return res.status(400).json({
+            success: false,
+            message: "Invalid withdrawal ID"
+        });
+    }
+
+    const session = await mongoose.startSession();
+
+    try {
+        let processedWithdrawal;
+
+        await session.withTransaction(async () => {
+            const withdrawal = await Withdrawal.findOne({
+                _id: id,
+                status: "PENDING"
+            }).session(session);
+
+            if (!withdrawal) {
+                const existing = await Withdrawal.findById(id)
+                    .session(session);
+
+                if (!existing) {
+                    throw new Error("Withdrawal not found");
+                }
+
+                throw new Error("Withdrawal already processed");
+            }
+
+            const amountPaise = withdrawal.amountPaise;
+
+            // Update the user's wallet
+            const walletUpdate = {
+                $inc: {
+                    pendingBalancePaise: -amountPaise
+                }
+            };
+
+            // Rejected requests return funds to available balance
+            if (newStatus === "REJECTED") {
+                walletUpdate.$inc.availableBalancePaise = amountPaise;
+            }
+
+            const updatedWallet = await Wallet.findOneAndUpdate(
+                {
+                    _id: withdrawal.wallet,
+                    pendingBalancePaise: { $gte: amountPaise }
+                },
+                walletUpdate,
+                {
+                    new: true,
+                    session
+                }
+            );
+
+            if (!updatedWallet) {
+                throw new Error("Unable to update wallet balance");
+            }
+
+            // Change withdrawal status only if still pending
+            const updatedWithdrawal = await Withdrawal.findOneAndUpdate(
+                {
+                    _id: id,
+                    status: "PENDING"
+                },
+                {
+                    $set: {
+                        status: newStatus,
+                        processedAt: new Date()
+                    }
+                },
+                {
+                    new: true,
+                    session
+                }
+            );
+
+            if (!updatedWithdrawal) {
+                throw new Error("Withdrawal already processed");
+            }
+
+            // Record released amount for rejected requests
+            if (newStatus === "REJECTED") {
+                await WalletTransaction.create(
+                    [{
+                        wallet: withdrawal.wallet,
+                        user: withdrawal.user,
+                        type: "WITHDRAWAL_RELEASE",
+                        amountPaise,
+                        balanceAfterPaise:
+                            updatedWallet.availableBalancePaise,
+                        description: "Rejected withdrawal amount released",
+                        referenceId: withdrawal._id
+                    }],
+                    { session }
+                );
+            }
+
+            // Record admin action
+            await AuditLog.create(
+                [{
+                    actor: req.user._id,
+                    action: newStatus === "APPROVED"
+                        ? "WITHDRAWAL_APPROVED"
+                        : "WITHDRAWAL_REJECTED",
+                    entityType: "Withdrawal",
+                    entityId: withdrawal._id,
+                    details: {
+                        amountPaise,
+                        previousStatus: "PENDING",
+                        newStatus
+                    },
+                    ipAddress: req.ip
+                }],
+                { session }
+            );
+
+            processedWithdrawal = updatedWithdrawal;
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: newStatus === "APPROVED"
+                ? "Withdrawal approved successfully (simulated)"
+                : "Withdrawal rejected and balance released",
+            withdrawal: {
+                id: processedWithdrawal._id,
+                amountPaise: processedWithdrawal.amountPaise,
+                status: processedWithdrawal.status,
+                processedAt: processedWithdrawal.processedAt
+            }
+        });
+
+    } catch (error) {
+        console.error("Process withdrawal error:", error);
+
+        const statusCode =
+            error.message === "Withdrawal not found" ? 404 :
+            error.message === "Withdrawal already processed" ? 409 :
+            error.message === "Unable to update wallet balance" ? 400 : 500;
+
+        return res.status(statusCode).json({
+            success: false,
+            message: statusCode === 500
+                ? "Unable to process withdrawal"
+                : error.message
+        });
+
+    } finally {
+        await session.endSession();
+    }
+};
+
+const approveWithdrawal = (req, res) =>
+    processWithdrawal(req, res, "APPROVED");
+
+const rejectWithdrawal = (req, res) =>
+    processWithdrawal(req, res, "REJECTED");
+
 module.exports = {
     createWithdrawal,
-    getWithdrawals
+    getWithdrawals,
+    getPendingWithdrawals,
+    approveWithdrawal,
+    rejectWithdrawal
 };
+

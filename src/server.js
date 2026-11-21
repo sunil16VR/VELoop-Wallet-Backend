@@ -46,6 +46,7 @@ app.use(async (req, res, next) => {
 app.use("/api/auth", authLimiter, require("./routes/authRoutes"));
 app.use("/api/wallet", require("./routes/walletRoutes"));
 app.use("/api/withdrawals", require("./routes/withdrawalRoutes"));
+app.use("/api/admin/withdrawals", require("./routes/adminWithdrawalRoutes"));
 
 app.use((req, res) => {
     res.status(404).json({
